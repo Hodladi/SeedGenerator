@@ -1,0 +1,45 @@
+[package]
+name = "bitcoin-seedgenerator"
+version = "0.1.0"
+edition = "2021"
+description = "Bitcoin SeedGenerator — airgapped, terminal-based BIP39 seed generator for single-sig and multi-sig wallets"
+license = "MIT"
+
+[[bin]]
+name = "seedgen"
+path = "src/main.rs"
+
+[dependencies]
+# Bitcoin primitives: BIP32 derivation, xpubs, fingerprints, networks.
+# `std` only — no network, no filesystem features enabled.
+bitcoin = { version = "0.32", default-features = false, features = ["std", "secp-recovery"] }
+# BIP39 mnemonic encoding/decoding + wordlist.
+bip39 = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
+# OS CSPRNG (getrandom). No userspace PRNG state to leak.
+getrandom = "0.2"
+# Explicit memory zeroization for every secret buffer.
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+# Terminal QR rendering (unicode half-blocks). Pure computation, no I/O.
+qrcode = { version = "0.14", default-features = false }
+# SHA-256 for the dice-entropy hash-extraction step.
+sha2 = "0.10"
+# HMAC-SHA256 and PBKDF2, for the SLIP-39 share digest and the Feistel
+# round function that encrypts the master secret.
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+
+[dev-dependencies]
+# Test-only: parses the official SLIP-39 reference vectors. Never linked
+# into the release binary.
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+# Only for process hardening: disabling core dumps and locking memory.
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"   # never unwind: no partially-dropped secrets, no backtrace spew
+strip = true
