@@ -276,18 +276,92 @@ secretly wrote a file would not. Add `--export ./out` under the same sandbox
 and it fails loudly at the write, which is the point: the only writes it
 performs are the ones you asked for.
 
+### Running on macOS
+
+macOS behaves differently enough from Linux in three places that the
+program's own preflight report can look alarming when it is fine, and look
+fine when it is not. All of the following was verified on Apple Silicon
+(macOS 25.x), not taken from documentation.
+
+**`Memory lock  NOT ACTIVE` is expected here.** `mlockall` needs privileges,
+and macOS's implementation is limited regardless. What actually protects you
+is further up the stack: macOS *compresses* memory before it swaps, and
+compressed pages stay in RAM. Check what your machine is really doing:
+
+```bash
+sysctl vm.swapusage
+```
+
+On a Mac with headroom this typically reads `total = 0.00M`, meaning nothing
+has been paged out at all — and macOS marks swap `(encrypted)` when it does
+exist. That makes the failed lock much less dangerous than the warning
+implies. It is still not a guarantee: memory pressure can create swap at any
+moment, and "encrypted" protects the file at rest, not a running system.
+
+**`Core dumps  disabled` does not cover macOS crash reports.** The program
+sets `RLIMIT_CORE` to zero, which stops a core file. macOS's `ReportCrash`
+daemon is a separate mechanism and is *not* affected by that limit. Since
+this binary is built with `panic = "abort"`, any panic aborts the process and
+macOS writes a `.ips` report to:
+
+```
+~/Library/Logs/DiagnosticReports/
+```
+
+Tested directly, with a program that zeroes `RLIMIT_CORE` and then aborts
+while holding a known string in memory: the report **was** created, and it
+captured the CPU register state and instruction bytes — but the string in
+memory did **not** appear in it. So these reports are not memory dumps. The
+residual risk is narrow: a register could hold a fragment of a secret at the
+instant of a crash. If the program ever aborts on you during a real
+generation, delete the report and regenerate the seed rather than reasoning
+about what a register might have held.
+
+**Your terminal may be writing the seed to disk.** This is the macOS-specific
+trap that catches people, and no amount of care inside the program can
+prevent it:
+
+* **iTerm2** can log sessions to a file automatically, and its "instant
+  replay" keeps scrollback beyond what is visible. Check
+  Preferences → Profiles → Session → Logging before you start.
+* **Terminal.app** participates in macOS Resume: window contents can be
+  persisted to `~/Library/Saved Application State/` and restored after a
+  reboot. Disable "Close windows when quitting an application", or quit with
+  ⌥⌘Q.
+* Shell history is not a concern here — the program never accepts secrets as
+  arguments — but scrollback is a different mechanism, and it captures
+  everything the program prints, seed words included.
+
+After a real run, `clear` is not enough. Close the window, and clear the
+scrollback buffer explicitly (⌘K in both Terminal.app and iTerm2).
+
+**Build notes.** The Homebrew `rust` formula works; so does `rustup`. Either
+produces a native `arm64` binary on Apple Silicon. Because you build it
+yourself, Gatekeeper and quarantine never enter the picture — there is no
+downloaded binary to notarize or approve.
+
+**What this adds up to.** Running here is entirely reasonable to learn the
+flow, to work on testnet, or to verify an existing backup. For a seed that
+will hold meaningful funds, the sensible move is still an amnesiac live USB:
+it makes the memory-lock question, the crash-report question and the
+scrollback question all disappear at once, rather than being three separate
+things you have to remember to check.
+
 ### What no software can guarantee
 
 This is the honest part, and it matters more than the list above.
 
 * **Swap and hibernation.** If `mlockall` fails — it usually does without
   root — the OS may page memory to disk. Use a machine with swap disabled.
+  On macOS the picture is more specific than this; see *Running on macOS*
+  above.
 * **A compromised OS.** A keylogger, a screen recorder, or a backdoored
   compiler defeats everything here. This is why the standard practice is an
   amnesiac live USB (Tails) on hardware that never returns to a network.
 * **The terminal.** Scrollback is cleared on exit, but a terminal emulator
   that logs sessions to a file, or a multiplexer with its own buffer, is
-  outside this program's reach. Close the terminal afterwards.
+  outside this program's reach. Close the terminal afterwards. iTerm2 and
+  Terminal.app both have ways of persisting it — see *Running on macOS*.
 * **The room.** Cameras, windows, and shoulders.
 * **Cold-boot attacks** on RAM that is still powered.
 
