@@ -59,10 +59,21 @@ OPTIONS:
 | `dice` | Nothing but your own dice | 99 for 256-bit, 50 for 128-bit |
 | `both` | Neither source alone | same as `dice` |
 
-`dice` hashes the rolls as ASCII digits with SHA-256, the same convention
-Coldcard and Ian Coleman's tool use — so the same rolls reproduce the same
-seed in an independent implementation, and you can verify this tool against
-another one.
+`dice` hashes the rolls as ASCII digits with SHA-256 — Coldcard's documented
+convention, so the same rolls reproduce the same seed there and you can
+verify this tool against a Coldcard (or against `echo -n "31415..." |
+shasum -a 256` by hand).
+
+One warning about cross-checking on iancoleman.io: its *dice* mode is *not*
+the same construction — it remaps every rolled 6 to 0 before hashing, so the
+same physical rolls give different words. That is a difference between the
+two conventions, not a backdoor in either tool. To cross-check there, enter
+the rolls in its **Base 10** mode instead.
+
+The 99-roll count for 256-bit is Coldcard's convention and is honestly 255.9
+bits (99 × log₂6), a shortfall of 0.09 bits — cryptographically meaningless,
+noted here because this README does not round security numbers in its own
+favour.
 
 `both` XORs the dice output with the OS CSPRNG. The result stays
 unpredictable unless **both** sources are compromised.
@@ -128,6 +139,21 @@ diverge. Recover to words first, then restore the words.
 
 A BIP39 passphrase is **not** part of the shares. Someone who collects the
 threshold still needs it — and so do you.
+
+Three more properties worth knowing:
+
+* Shares are generated with the **extendable-backup flag** (the modern
+  default). SLIP-39 tools from before ~2023 — old Trezor firmware, old
+  libraries — will reject them as checksum-invalid. Current tools, including
+  Trezor's reference implementation, read them fine; recovery here accepts
+  both extendable and non-extendable sets, including multi-group
+  ("Super Shamir") sets from other tools.
+* Recovery follows the spec exactly: it takes **exactly** the threshold
+  number of shares, and rejects surplus ones rather than silently ignoring
+  them. A recovery drill that "passes" while some shares on the table were
+  never even validated is worse than one that fails.
+* Share entry during recovery is hidden (no echo). Nothing secret is on
+  screen until the recovered words themselves are revealed at the end.
 
 ## Watch-only export
 
@@ -253,12 +279,25 @@ with each cosigner subset you would actually rely on.
 * **No secrets in argv or environment.** Both are readable by other processes
   via `ps`, and argv lands in shell history. Seeds and passphrases are read
   from stdin only, with terminal echo disabled for passphrases.
-* **Zeroization.** Every entropy buffer, seed, mnemonic, and passphrase lives
-  in a `Zeroizing` container and is overwritten with zeroes on drop.
+* **Zeroization.** Every secret-bearing heap buffer — entropy, seed,
+  mnemonic, passphrase, SLIP-39 share values and every intermediate in the
+  Shamir math — lives in a `Zeroizing` container or a type with a zeroizing
+  `Drop`, and is overwritten with zeroes rather than merely freed. Hidden
+  input buffers are pre-sized so reallocation cannot strand partial copies.
+
+  Two narrow, honest exceptions remain: BIP32 *chain codes* inside the
+  `bitcoin` crate's key types expose no mutable access and cannot be wiped
+  (the private key scalars themselves are explicitly erased), and stack
+  copies that the compiler spills are outside any library's reach. Both are
+  noted where they occur in the source.
 * **No core dumps.** `RLIMIT_CORE` is set to zero at startup, so a crash
   cannot write process memory — seed included — to disk.
-* **`panic = "abort"`.** No unwinding, so no partially-dropped secrets and no
-  backtrace spew.
+* **`panic = "abort"`,** and SIGINT/SIGTERM/SIGHUP/SIGQUIT/SIGABRT are
+  caught by an async-signal-safe handler that wipes the screen and
+  scrollback before exiting. Ctrl-C mid-ceremony does not leave a seed
+  phrase, dice rolls or a Shamir share sitting in the terminal — and on
+  macOS the SIGABRT path also exits before ReportCrash can write a register
+  snapshot.
 * **Memory locking.** `mlockall` is attempted so the kernel may not page
   secrets to swap. This commonly fails without privileges, which is why the
   program **reports** whether it succeeded instead of assuming it did.

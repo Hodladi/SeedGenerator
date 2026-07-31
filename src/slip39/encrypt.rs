@@ -39,7 +39,8 @@ fn round_function(
     password.push(i);
     password.extend_from_slice(passphrase);
 
-    let mut full_salt = Vec::with_capacity(salt.len() + r.len());
+    // The salt embeds R — half the secret — so it is zeroized like the rest.
+    let mut full_salt = Zeroizing::new(Vec::with_capacity(salt.len() + r.len()));
     full_salt.extend_from_slice(salt);
     full_salt.extend_from_slice(r);
 

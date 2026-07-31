@@ -47,6 +47,9 @@ pub struct WatchOnly {
     label: String,
     policy: Policy,
     keys: Vec<KeyOrigin>,
+    /// True when the seed already existed before this run. Decides the
+    /// rescan behaviour the Bitcoin Core export asks for.
+    imported: bool,
 }
 
 impl WatchOnly {
@@ -58,16 +61,27 @@ impl WatchOnly {
             label: sanitize(label),
             policy: Policy::SingleSig,
             keys,
+            imported: false,
         })
     }
 
     pub fn multisig(label: &str, threshold: usize, keys: Vec<KeyOrigin>) -> Result<Self, String> {
-        derive::validate_quorum(threshold, keys.len())?;
+        // Render one descriptor up front so the full cosigner-set validation
+        // (script types, networks, duplicate xpubs) fails at construction,
+        // not halfway through writing files.
+        derive::multisig_descriptor(threshold, &keys, 0)?;
         Ok(WatchOnly {
             label: sanitize(label),
             policy: Policy::MultiSig { threshold },
             keys,
+            imported: false,
         })
+    }
+
+    /// Mark the wallet as built from a pre-existing seed.
+    pub fn imported(mut self) -> Self {
+        self.imported = true;
+        self
     }
 
     fn network(&self) -> Network {
@@ -154,7 +168,15 @@ impl WatchOnly {
         }
 
         for (file, path) in files.iter().zip(&paths) {
-            fs::write(path, &file.contents)
+            // `create_new` makes existence-check-and-create one atomic step,
+            // so nothing can slip a file in between the check above and this
+            // write and get clobbered.
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(file.contents.as_bytes()))
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
         Ok(paths)
@@ -226,6 +248,12 @@ impl WatchOnly {
 
     /// `importdescriptors` payload for `bitcoin-cli`.
     fn core_json(&self) -> Result<String, String> {
+        // Core reads `timestamp` as "scan the chain from here". For a seed
+        // generated this run, "now" is right — there is no history to find.
+        // For an *imported* seed, "now" silently hides every prior
+        // transaction: the wallet imports fine and shows an empty balance,
+        // which reads as lost funds. Timestamp 0 forces a full rescan.
+        let timestamp = if self.imported { "0" } else { "\"now\"" };
         let entries: Vec<String> = self
             .descriptors()?
             .into_iter()
@@ -236,7 +264,7 @@ impl WatchOnly {
                 format!(
                     "  {{\n    \"desc\": \"{desc}\",\n    \"active\": true,\n    \
                      \"internal\": {internal},\n    \"range\": [0, 999],\n    \
-                     \"timestamp\": \"now\"\n  }}"
+                     \"timestamp\": {timestamp}\n  }}"
                 )
             })
             .collect();
@@ -279,8 +307,9 @@ impl WatchOnly {
             return Err("no single-sig accounts to export".into());
         }
         Ok(format!(
-            "{{\n  \"chain\": \"{}\",\n  \"xfp\": \"{master_fp}\",\n  \"account\": 0,\n{}\n}}\n",
+            "{{\n  \"chain\": \"{}\",\n  \"xfp\": \"{master_fp}\",\n  \"account\": {},\n{}\n}}\n",
             chain_tag(self.network()),
+            self.keys[0].account(),
             blocks.join(",\n")
         ))
     }
@@ -345,9 +374,21 @@ impl WatchOnly {
                 "Output descriptors (BIP380). The universal format — start here.\n    \
                  Sparrow: File > Import > Output Descriptor. Also Nunchuk, Specter, Liana."
             } else if f.name.ends_with("-bitcoin-core.json") {
-                "Bitcoin Core. Create a watch-only wallet, then import:\n    \
-                 bitcoin-cli createwallet \"<name>\" true true \"\" false true\n    \
-                 bitcoin-cli -rpcwallet=<name> importdescriptors \"$(cat <this file>)\""
+                if self.imported {
+                    // The timestamp-0 rescan is slow, and a user who did not
+                    // expect it will assume the import hung. Say so.
+                    "Bitcoin Core. Create a watch-only wallet, then import:\n    \
+                     bitcoin-cli createwallet \"<name>\" true true \"\" false true\n    \
+                     bitcoin-cli -rpcwallet=<name> importdescriptors \"$(cat <this file>)\"\n    \
+                     This seed existed before this export, so the file requests a \
+                     FULL chain\n    rescan (timestamp 0). The import will take a \
+                     long time — that is the\n    rescan finding your history, not \
+                     a hang."
+                } else {
+                    "Bitcoin Core. Create a watch-only wallet, then import:\n    \
+                     bitcoin-cli createwallet \"<name>\" true true \"\" false true\n    \
+                     bitcoin-cli -rpcwallet=<name> importdescriptors \"$(cat <this file>)\""
+                }
             } else if f.name.ends_with("-coldcard.json") {
                 "Coldcard-style JSON, for wallets that want a file rather than a \
                  descriptor.\n    Read by Sparrow, BlueWallet, Specter and Nunchuk."
@@ -409,7 +450,12 @@ fn network_name(n: Network) -> &'static str {
 }
 
 fn chain_tag(n: Network) -> &'static str {
-    if n == Network::Bitcoin { "BTC" } else { "XTN" }
+    match n {
+        Network::Bitcoin => "BTC",
+        // Coldcard's own tags: XTN covers testnet/signet, XRT is regtest.
+        Network::Regtest => "XRT",
+        _ => "XTN",
+    }
 }
 
 fn bip_tag(s: ScriptType) -> Option<&'static str> {
@@ -443,6 +489,22 @@ mod tests {
         KeyOrigin::from_seed(secret.seed_bytes(), Network::Bitcoin, script_type, 0).unwrap()
     }
 
+    /// Three DISTINCT cosigners — duplicate xpubs are rejected by design.
+    fn three_cosigners() -> Vec<KeyOrigin> {
+        let secret = Secret::from_entropy(&[0x11; 32], "").unwrap();
+        (0..3)
+            .map(|account| {
+                KeyOrigin::from_seed(
+                    secret.seed_bytes(),
+                    Network::Bitcoin,
+                    ScriptType::MultisigNativeSegwit,
+                    account,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
     /// The guarantee this module exists to keep.
     ///
     /// Generates a wallet, renders every export file, and asserts that no
@@ -454,12 +516,7 @@ mod tests {
         let seed_hex: String = secret.seed_bytes().iter().map(|b| format!("{b:02x}")).collect();
 
         let single = WatchOnly::single_sig("test", vec![key(ScriptType::NativeSegwit)]).unwrap();
-        let multi = WatchOnly::multisig(
-            "vault",
-            2,
-            vec![key(ScriptType::MultisigNativeSegwit); 3],
-        )
-        .unwrap();
+        let multi = WatchOnly::multisig("vault", 2, three_cosigners()).unwrap();
 
         for wallet in [&single, &multi] {
             for file in wallet.files().unwrap() {
@@ -508,8 +565,43 @@ mod tests {
     }
 
     #[test]
+    fn imported_seeds_ask_core_for_a_full_rescan() {
+        // A fresh seed has no history: "now" is right. An imported seed may
+        // be funded: timestamp 0 forces the rescan that finds the history.
+        let fresh = WatchOnly::single_sig("w", vec![key(ScriptType::NativeSegwit)]).unwrap();
+        assert!(fresh.core_json().unwrap().contains("\"timestamp\": \"now\""));
+
+        let imported = WatchOnly::single_sig("w", vec![key(ScriptType::NativeSegwit)])
+            .unwrap()
+            .imported();
+        assert!(imported.core_json().unwrap().contains("\"timestamp\": 0"));
+    }
+
+    #[test]
+    fn coldcard_account_field_matches_the_derivation_path() {
+        let secret = Secret::from_entropy(&[0x11; 32], "").unwrap();
+        let k =
+            KeyOrigin::from_seed(secret.seed_bytes(), Network::Bitcoin, ScriptType::NativeSegwit, 3)
+                .unwrap();
+        let json = WatchOnly::single_sig("w", vec![k]).unwrap().coldcard_json().unwrap();
+        assert!(json.contains("\"account\": 3"), "account must follow the path: {json}");
+        assert!(json.contains("m/84'/0'/3'"));
+    }
+
+    #[test]
+    fn duplicate_cosigners_fail_at_construction() {
+        let mut keys = three_cosigners();
+        keys.push(keys[0].clone());
+        let err = match WatchOnly::multisig("v", 2, keys) {
+            Err(e) => e,
+            Ok(_) => panic!("duplicate cosigners must be rejected"),
+        };
+        assert!(err.contains("more than once"), "got: {err}");
+    }
+
+    #[test]
     fn bsms_record_matches_the_spec_shape() {
-        let keys = vec![key(ScriptType::MultisigNativeSegwit); 3];
+        let keys = three_cosigners();
         let w = WatchOnly::multisig("vault", 2, keys.clone()).unwrap();
         let bsms = w.bsms().unwrap();
 
@@ -533,15 +625,13 @@ mod tests {
         assert!(txt.contains("/1/*)"), "separate change descriptor missing");
         assert!(txt.contains("/<0;1>/*)"), "multipath descriptor missing");
 
-        let multi =
-            WatchOnly::multisig("v", 2, vec![key(ScriptType::MultisigNativeSegwit); 3]).unwrap();
+        let multi = WatchOnly::multisig("v", 2, three_cosigners()).unwrap();
         assert!(multi.descriptor_txt().unwrap().contains("/<0;1>/*"));
     }
 
     #[test]
     fn multisig_config_lists_every_cosigner() {
-        let keys = vec![key(ScriptType::MultisigNativeSegwit); 3];
-        let w = WatchOnly::multisig("vault", 2, keys).unwrap();
+        let w = WatchOnly::multisig("vault", 2, three_cosigners()).unwrap();
         let cfg = w.multisig_config().unwrap();
         assert!(cfg.contains("Policy: 2 of 3"));
         assert!(cfg.contains("Format: P2WSH"));

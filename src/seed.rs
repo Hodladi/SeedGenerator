@@ -5,7 +5,7 @@
 //! drop; neither is ever formatted into a `String` that outlives the screen.
 
 use bip39::{Language, Mnemonic};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A generated mnemonic together with the seed derived from it.
 pub struct Secret {
@@ -29,7 +29,11 @@ impl Secret {
         }
         let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy)
             .map_err(|e| format!("mnemonic encoding failed: {e}"))?;
-        let seed = Zeroizing::new(mnemonic.to_seed(passphrase).to_vec());
+        // `to_seed` returns a stack array; copy it into the zeroized heap
+        // buffer, then wipe the stack original rather than merely drop it.
+        let mut raw = mnemonic.to_seed(passphrase);
+        let seed = Zeroizing::new(raw.to_vec());
+        raw.zeroize();
 
         Ok(Secret {
             mnemonic,
@@ -46,16 +50,23 @@ impl Secret {
         // Normalise what a human types: the BIP39 wordlist is lowercase, and
         // extra or ragged whitespace is a transcription artefact, not part of
         // the secret. The checksum still has to hold afterwards.
-        let normalized: Zeroizing<String> = Zeroizing::new(
-            words
-                .split_whitespace()
-                .map(|w| w.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        let mut normalized: Zeroizing<String> = Zeroizing::new(String::with_capacity(words.len()));
+        for w in words.split_whitespace() {
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            // Char-by-char, so no per-word String is allocated and freed
+            // unwiped. The wordlist is ASCII; anything else will simply fail
+            // the parse below.
+            for c in w.chars() {
+                normalized.extend(c.to_lowercase());
+            }
+        }
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)
             .map_err(|e| format!("invalid mnemonic: {e}"))?;
-        let seed = Zeroizing::new(mnemonic.to_seed(passphrase).to_vec());
+        let mut raw = mnemonic.to_seed(passphrase);
+        let seed = Zeroizing::new(raw.to_vec());
+        raw.zeroize();
         Ok(Secret {
             mnemonic,
             seed,
@@ -83,8 +94,10 @@ impl Secret {
     /// words, so a recovered backup can be typed into any wallet. Splitting
     /// the 64-byte seed would recover something no wallet accepts as input.
     pub fn entropy(&self) -> Zeroizing<Vec<u8>> {
-        let (bytes, len) = self.mnemonic.to_entropy_array();
-        Zeroizing::new(bytes[..len].to_vec())
+        let (mut bytes, len) = self.mnemonic.to_entropy_array();
+        let out = Zeroizing::new(bytes[..len].to_vec());
+        bytes.zeroize();
+        out
     }
 
     pub fn passphrase_used(&self) -> bool {

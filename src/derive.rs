@@ -112,8 +112,11 @@ pub struct KeyOrigin {
 impl KeyOrigin {
     /// Derive the account xpub for `script_type` from a BIP39 seed.
     ///
-    /// The master private key exists only inside this function and is dropped
-    /// before it returns — only the neutered xpub escapes.
+    /// The master private key exists only inside this function; its secret
+    /// scalar is explicitly erased before returning — `drop` alone would
+    /// only free the memory, not wipe it. The chain codes cannot be erased
+    /// the same way (`ChainCode` exposes no mutable access), which is the
+    /// remaining, documented gap.
     pub fn from_seed(
         seed: &[u8],
         network: Network,
@@ -121,13 +124,14 @@ impl KeyOrigin {
         account: u32,
     ) -> Result<Self, String> {
         let secp = Secp256k1::new();
-        let master = Xpriv::new_master(network, seed).map_err(|e| format!("bad seed: {e}"))?;
+        let mut master = Xpriv::new_master(network, seed).map_err(|e| format!("bad seed: {e}"))?;
         let fingerprint = master.fingerprint(&secp);
         let path = script_type.account_path(network, account);
-        let account_xpriv = master
-            .derive_priv(&secp, &path)
-            .map_err(|e| format!("derivation failed: {e}"))?;
+        let derived = master.derive_priv(&secp, &path);
+        master.private_key.non_secure_erase();
+        let mut account_xpriv = derived.map_err(|e| format!("derivation failed: {e}"))?;
         let xpub = Xpub::from_priv(&secp, &account_xpriv);
+        account_xpriv.private_key.non_secure_erase();
 
         Ok(KeyOrigin {
             fingerprint,
@@ -141,6 +145,20 @@ impl KeyOrigin {
     /// The canonical `xpub…`/`tpub…` form. Descriptors always use this.
     pub fn xpub_string(&self) -> String {
         self.xpub.to_string()
+    }
+
+    /// The BIP44 account number, read back out of the derivation path.
+    ///
+    /// Component 2 (`m/84'/0'/N'`) for every script type this program
+    /// derives, including BIP48 multisig. Exports that carry an `account`
+    /// field must use this rather than hardcoding 0, or an `--account 3`
+    /// export contradicts its own derivation path.
+    pub fn account(&self) -> u32 {
+        use bitcoin::bip32::ChildNumber;
+        match self.path.as_ref().get(2) {
+            Some(ChildNumber::Hardened { index }) => *index,
+            _ => 0,
+        }
     }
 
     /// Fingerprint of the *account* key itself, as distinct from
@@ -336,12 +354,30 @@ fn multisig_prelude(
     if keys.iter().any(|k| k.network != keys[0].network) {
         return Err("all cosigners must use the same network".into());
     }
+    // The same xpub twice makes an M-of-N quorum weaker than advertised: one
+    // physical seed then counts as two cosigners, so a "2-of-3" needs only
+    // that seed to spend. Never worth a warning — always an error.
+    for (i, a) in keys.iter().enumerate() {
+        if keys.iter().skip(i + 1).any(|b| b.xpub == a.xpub) {
+            return Err(format!(
+                "cosigner xpub {} appears more than once — an {threshold}-of-{} \
+                 quorum built on a repeated key is weaker than it claims",
+                a.xpub_string(),
+                keys.len()
+            ));
+        }
+    }
     Ok(script_type.descriptor_wrapper())
 }
 
 /// First receive address of an M-of-N `sortedmulti` wallet.
+///
+/// Runs the full cosigner-set validation, not just the quorum check: this is
+/// the address a BSMS record tells every cosigner to verify against, so it
+/// must be impossible to compute one from a set the descriptor functions
+/// would reject.
 pub fn multisig_first_address(threshold: usize, keys: &[KeyOrigin]) -> Result<String, String> {
-    validate_quorum(threshold, keys.len())?;
+    multisig_prelude(threshold, keys)?;
     let secp = Secp256k1::new();
     let path = DerivationPath::from_str("m/0/0").expect("constant path");
 
@@ -433,8 +469,13 @@ pub fn with_checksum(desc: &str) -> String {
         let pos = match INPUT_CHARSET.iter().position(|&x| x == ch) {
             Some(p) => p as u64,
             // Unreachable for descriptors we build ourselves; returning the
-            // bare descriptor is safer than emitting a wrong checksum.
-            None => return desc.to_string(),
+            // bare descriptor is safer than emitting a wrong checksum. The
+            // debug_assert turns any future regression into a test failure
+            // instead of a silently unchecksummed export.
+            None => {
+                debug_assert!(false, "descriptor contains 0x{ch:02x}, outside the charset");
+                return desc.to_string();
+            }
         };
         c = polymod(c, pos & 31);
         cls = cls * 3 + (pos >> 5);
@@ -616,22 +657,42 @@ mod tests {
         assert!(a.starts_with("bc1q"));
     }
 
+    /// Distinct cosigners derived from distinct accounts of the test seed.
+    fn cosigners(n: usize) -> Vec<KeyOrigin> {
+        (0..n as u32)
+            .map(|account| {
+                KeyOrigin::from_seed(
+                    &test_seed(),
+                    Network::Bitcoin,
+                    ScriptType::MultisigNativeSegwit,
+                    account,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
     #[test]
     fn quorum_is_validated() {
-        let key = KeyOrigin::from_seed(
-            &test_seed(),
-            Network::Bitcoin,
-            ScriptType::MultisigNativeSegwit,
-            0,
-        )
-        .unwrap();
-        let keys = vec![key.clone(), key.clone()];
+        let keys = cosigners(2);
         assert!(multisig_descriptor(3, &keys, 0).is_err(), "M > N rejected");
         assert!(multisig_descriptor(0, &keys, 0).is_err(), "M = 0 rejected");
         assert!(multisig_descriptor(2, &keys, 0).is_ok());
 
-        let too_many = vec![key; 16];
-        assert!(multisig_descriptor(2, &too_many, 0).is_err(), "N > 15 rejected");
+        assert!(multisig_descriptor(2, &cosigners(16), 0).is_err(), "N > 15 rejected");
+    }
+
+    #[test]
+    fn duplicate_cosigner_keys_are_rejected() {
+        // The same xpub twice turns a 2-of-3 into an effective 2-of-2 for
+        // whoever holds that one seed. Must fail loudly, in every form.
+        let mut keys = cosigners(2);
+        keys.push(keys[0].clone());
+        let err = multisig_descriptor(2, &keys, 0).unwrap_err();
+        assert!(err.contains("more than once"), "got: {err}");
+        assert!(multisig_descriptor_multipath(2, &keys).is_err());
+        assert!(multisig_descriptor_template(2, &keys).is_err());
+        assert!(multisig_first_address(2, &keys).is_err());
     }
 
     #[test]

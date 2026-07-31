@@ -15,6 +15,18 @@ pub fn prompt(msg: &str) -> io::Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// Like `prompt`, but the input lands in a zeroized buffer.
+///
+/// For input that is echoed on screen (the user needs to see it) yet still
+/// secret-bearing — dice rolls, which in dice-only mode *are* the seed.
+fn prompt_zeroized(msg: &str) -> io::Result<Zeroizing<String>> {
+    print!("  {msg}");
+    io::stdout().flush()?;
+    let mut line = Zeroizing::new(String::with_capacity(4096));
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(Zeroizing::new(line.trim().to_string()))
+}
+
 /// Ask a yes/no question. `default_yes` decides what a bare Enter means.
 pub fn confirm(msg: &str, default_yes: bool) -> io::Result<bool> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
@@ -78,7 +90,10 @@ pub fn read_hidden(msg: &str) -> io::Result<Zeroizing<String>> {
 
     print!("  {msg}");
     io::stdout().flush()?;
-    let mut line = Zeroizing::new(String::new());
+    // Pre-reserve generously: if `read_line` had to grow the String, each
+    // reallocation would abandon an unzeroized partial copy of the secret in
+    // freed heap. 4 KiB comfortably holds a passphrase or a share mnemonic.
+    let mut line = Zeroizing::new(String::with_capacity(4096));
     let result = io::stdin().lock().read_line(&mut line);
 
     if is_tty {
@@ -118,12 +133,15 @@ pub fn read_dice(count: usize) -> io::Result<Zeroizing<Vec<u8>>> {
 
     while rolls.len() < count {
         let remaining = count - rolls.len();
-        let line = prompt(&format!("[{:>3}/{count}] rolls, {remaining} left: ", rolls.len()))?;
+        let line =
+            prompt_zeroized(&format!("[{:>3}/{count}] rolls, {remaining} left: ", rolls.len()))?;
         if line.is_empty() {
             continue;
         }
 
-        let mut batch = Vec::new();
+        // Dice rolls are the seed in dice-only mode — the batch buffer is
+        // zeroized like every other secret.
+        let mut batch: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(line.len()));
         let mut bad = None;
         for ch in line.chars().filter(|c| !c.is_whitespace() && *c != ',') {
             match ch.to_digit(10) {
@@ -140,7 +158,7 @@ pub fn read_dice(count: usize) -> io::Result<Zeroizing<Vec<u8>>> {
         match bad {
             Some(ch) => println!("  ! '{ch}' is not a die face (1-6). Batch ignored, re-enter it."),
             None => {
-                for d in batch {
+                for &d in batch.iter() {
                     if rolls.len() < count {
                         rolls.push(d);
                     }

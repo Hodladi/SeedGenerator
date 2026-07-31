@@ -132,6 +132,7 @@ SECURITY
 
 fn main() -> ExitCode {
     let hardening = security::harden();
+    security::install_interrupt_wipe();
 
     let config = match parse_args() {
         Ok(Some(c)) => c,
@@ -252,10 +253,18 @@ fn parse_args() -> Result<Option<Config>, String> {
                 config.account = v
                     .parse()
                     .map_err(|_| format!("--account must be a number, got '{v}'"))?;
+                // Hardened derivation indices stop at 2^31 - 1; a larger
+                // account would panic inside path construction.
+                if config.account >= 0x8000_0000 {
+                    return Err(format!(
+                        "--account must be below 2147483648, got {}",
+                        config.account
+                    ));
+                }
             }
             "--multisig" => {
                 let v = value()?;
-                config.quorum = Some(parse_quorum(&v)?);
+                config.quorum = Some(parse_multisig_quorum(&v)?);
             }
             "--multisig-script" => {
                 multisig_script = Some(match value()?.as_str() {
@@ -266,20 +275,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--shamir" => {
                 let v = value()?;
-                let (m, n) = parse_quorum(&v)?;
-                if m < 2 {
-                    return Err(
-                        "a Shamir threshold of 1 gives every share the whole seed; use 2 or more"
-                            .into(),
-                    );
-                }
-                if n > slip39::MAX_SHARE_COUNT as usize {
-                    return Err(format!(
-                        "SLIP-39 allows at most {} shares",
-                        slip39::MAX_SHARE_COUNT
-                    ));
-                }
-                config.shamir = Some((m as u8, n as u8));
+                config.shamir = Some(parse_shamir_quorum(&v)?);
             }
             "--recover-shamir" => config.recover_shamir = true,
             "--export" => config.export = Some(std::path::PathBuf::from(value()?)),
@@ -315,7 +311,12 @@ fn parse_args() -> Result<Option<Config>, String> {
     Ok(Some(config))
 }
 
-/// Parse `"2-of-3"` into `(2, 3)`.
+/// Parse `"2-of-3"` into `(2, 3)`, with no upper bound on N.
+///
+/// The bound differs by use: multisig allows 15 cosigners, SLIP-39 allows 16
+/// shares. Each caller applies its own limit so the error can name the right
+/// concept — reusing one capped parser here is exactly how `--shamir 2-of-16`
+/// once failed with a complaint about "cosigners".
 fn parse_quorum(s: &str) -> Result<(usize, usize), String> {
     let normalized = s.to_lowercase().replace("of", "-");
     let parts: Vec<&str> = normalized
@@ -332,14 +333,37 @@ fn parse_quorum(s: &str) -> Result<(usize, usize), String> {
     let n: usize = parts[1]
         .trim()
         .parse()
-        .map_err(|_| format!("bad cosigner count in '{s}'"))?;
+        .map_err(|_| format!("bad count in '{s}'"))?;
     if m == 0 || m > n {
         return Err(format!("threshold {m} of {n} is not satisfiable"));
     }
+    Ok((m, n))
+}
+
+/// Parse and bound a multisig quorum.
+fn parse_multisig_quorum(s: &str) -> Result<(usize, usize), String> {
+    let (m, n) = parse_quorum(s)?;
     if n > 15 {
         return Err("at most 15 cosigners are supported".into());
     }
     Ok((m, n))
+}
+
+/// Parse and bound a SLIP-39 share quorum.
+fn parse_shamir_quorum(s: &str) -> Result<(u8, u8), String> {
+    let (m, n) = parse_quorum(s)?;
+    if m < 2 {
+        return Err(
+            "a Shamir threshold of 1 gives every share the whole seed; use 2 or more".into(),
+        );
+    }
+    if n > slip39::MAX_SHARE_COUNT as usize {
+        return Err(format!(
+            "SLIP-39 allows at most {} shares",
+            slip39::MAX_SHARE_COUNT
+        ));
+    }
+    Ok((m as u8, n as u8))
 }
 
 /// If the user passed no options at all, walk them through the choices.
@@ -369,7 +393,7 @@ fn maybe_wizard(config: Config) -> Result<Config, String> {
 
     if mode == 1 {
         let q = input::prompt("Quorum (e.g. 2-of-3): ").map_err(io_err)?;
-        c.quorum = Some(parse_quorum(&q)?);
+        c.quorum = Some(parse_multisig_quorum(&q)?);
         c.script = ScriptType::MultisigNativeSegwit;
 
         // The whole point of multisig is that no single event compromises the
@@ -453,15 +477,11 @@ fn maybe_wizard(config: Config) -> Result<Config, String> {
         println!("  3-of-5 is a common choice. Enter as M-of-N.");
         loop {
             let raw = input::prompt("  Shares (M-of-N): ").map_err(io_err)?;
-            match parse_quorum(&raw) {
-                Ok((m, n)) if m >= 2 && n <= slip39::MAX_SHARE_COUNT as usize => {
-                    c.shamir = Some((m as u8, n as u8));
+            match parse_shamir_quorum(&raw) {
+                Ok(q) => {
+                    c.shamir = Some(q);
                     break;
                 }
-                Ok((m, _)) if m < 2 => {
-                    render::warn("A threshold of 1 gives every share the whole seed.")
-                }
-                Ok(_) => render::warn("SLIP-39 allows at most 16 shares."),
                 Err(e) => render::warn(&e),
             }
         }
@@ -547,7 +567,9 @@ fn run_recover_shamir() -> Result<(), String> {
     println!("  Enter one share per line. Submit an empty line when done.");
     println!("  The shares themselves say how many are required.");
 
-    let mut collected: Vec<String> = Vec::new();
+    // Shares jointly are the seed — they live in zeroized buffers, exactly
+    // like the seed they reconstruct.
+    let mut collected: Vec<Zeroizing<String>> = Vec::new();
     loop {
         let raw = input::read_hidden(&format!("\n  Share {}: ", collected.len() + 1))
             .map_err(|e| e.to_string())?;
@@ -562,15 +584,32 @@ fn run_recover_shamir() -> Result<(), String> {
         // confusing failure after every share is in.
         match slip39::Share::from_mnemonic(&raw) {
             Ok(share) => {
-                collected.push(raw.trim().to_string());
-                println!(
-                    "  ✓ share {} of a {}-of-N set accepted ({} so far)",
-                    share.member_index + 1,
-                    share.member_threshold,
-                    collected.len()
-                );
-                if collected.len() >= share.member_threshold as usize {
-                    println!("  Threshold reached — submit an empty line to recover.");
+                collected.push(Zeroizing::new(raw.trim().to_string()));
+                if share.group_count > 1 {
+                    // Multi-group sets (Trezor "Super Shamir") need whole
+                    // groups, so a flat member-count hint would mislead.
+                    println!(
+                        "  ✓ share {} accepted — group {} of {}, needs {} share(s) \
+                         from this group ({} collected in total)",
+                        share.member_index + 1,
+                        share.group_index + 1,
+                        share.group_count,
+                        share.member_threshold,
+                        collected.len()
+                    );
+                } else {
+                    println!(
+                        "  ✓ share {} of a {}-of-N set accepted ({} so far)",
+                        share.member_index + 1,
+                        share.member_threshold,
+                        collected.len()
+                    );
+                    // SLIP-39 recovery takes *exactly* the threshold, and a
+                    // single-group set can never need more — stop asking.
+                    if collected.len() >= share.member_threshold as usize {
+                        println!("  Threshold reached — recovering.");
+                        break;
+                    }
                 }
             }
             Err(e) => render::warn(&e),
@@ -605,10 +644,24 @@ fn collect_passphrase() -> Result<Zeroizing<String>, String> {
     loop {
         let a = input::read_hidden("Passphrase: ").map_err(|e| e.to_string())?;
         let b = input::read_hidden("Confirm:    ").map_err(|e| e.to_string())?;
-        if a.as_str() == b.as_str() {
-            return Ok(a);
+        if a.as_str() != b.as_str() {
+            render::warn("The two entries differ. Try again.");
+            continue;
         }
-        render::warn("The two entries differ. Try again.");
+        // An empty passphrase after explicitly asking for one is far more
+        // likely a stray Enter than a decision. Silently accepting it would
+        // leave the user believing a passphrase protects the wallet when
+        // none does.
+        if a.is_empty() {
+            render::warn("Empty input — NO passphrase will be used.");
+            if input::confirm("Continue without a passphrase?", false)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(a);
+            }
+            continue;
+        }
+        return Ok(a);
     }
 }
 
@@ -692,7 +745,13 @@ fn run_single_sig(config: &Config, passphrase: &str) -> Result<(), String> {
         show_shamir_shares(&secret, m, n)?;
     }
     if let Some(dir) = &config.export {
-        write_export(export::WatchOnly::single_sig(&config.label, vec![key])?, dir)?;
+        let mut wallet = export::WatchOnly::single_sig(&config.label, vec![key])?;
+        if config.import {
+            // An imported seed may have history; the Core export must ask
+            // for a rescan or the balance will show as zero.
+            wallet = wallet.imported();
+        }
+        write_export(wallet, dir)?;
     }
     finish(config.import)
 }
@@ -795,7 +854,7 @@ fn run_multisig(
         println!("  Enter the xpub of each remaining cosigner. These are public keys;");
         println!("  never type another cosigner's seed words into this or any machine.");
         for i in 2..=total {
-            let key = read_cosigner_xpub(i, total, config)?;
+            let key = read_cosigner_xpub(i, total, config, &keys)?;
             keys.push(key);
         }
     }
@@ -826,17 +885,23 @@ fn run_multisig(
     }
 
     if let Some(dir) = &config.export {
-        write_export(
-            export::WatchOnly::multisig(&config.label, threshold, keys)?,
-            dir,
-        )?;
+        let mut wallet = export::WatchOnly::multisig(&config.label, threshold, keys)?;
+        if config.import {
+            wallet = wallet.imported();
+        }
+        write_export(wallet, dir)?;
     }
 
     finish(config.import)
 }
 
-fn read_cosigner_xpub(index: usize, total: usize, config: &Config) -> Result<KeyOrigin, String> {
-    use bitcoin::bip32::{DerivationPath, Fingerprint, Xpub};
+fn read_cosigner_xpub(
+    index: usize,
+    total: usize,
+    config: &Config,
+    already: &[KeyOrigin],
+) -> Result<KeyOrigin, String> {
+    use bitcoin::bip32::{Fingerprint, Xpub};
     use std::str::FromStr;
 
     loop {
@@ -864,6 +929,49 @@ fn read_cosigner_xpub(index: usize, total: usize, config: &Config) -> Result<Key
             }
         };
 
+        // The xpub encodes which network it was derived for. A tpub pasted
+        // into a mainnet setup would otherwise survive into the descriptor —
+        // the network check in `multisig_descriptor` compares KeyOrigin
+        // fields, which are stamped from config, not from the pasted key.
+        let expects_mainnet = config.network == Network::Bitcoin;
+        let key_is_mainnet = xpub.network == bitcoin::NetworkKind::Main;
+        if key_is_mainnet != expects_mainnet {
+            render::warn(&format!(
+                "that key is for {}, but this wallet is {:?} — wrong export from the cosigner?",
+                if key_is_mainnet { "mainnet" } else { "a test network" },
+                config.network
+            ));
+            continue;
+        }
+
+        // An account-level key for the BIP48 path has depth 4. A master or
+        // wrong-level xpub would parse fine here, but every cosigner would
+        // then derive different addresses and the wallets would never agree.
+        let path = config.script.account_path(config.network, config.account);
+        let expected_depth = path.len() as u8;
+        if xpub.depth != expected_depth {
+            render::warn(&format!(
+                "that key has depth {} but the {} path needs an account-level key \
+                 (depth {}). Export the ACCOUNT xpub from the cosigner's wallet, \
+                 not the master key.",
+                xpub.depth,
+                config.script.label(),
+                expected_depth
+            ));
+            continue;
+        }
+
+        // Catch a duplicate immediately — the descriptor functions would
+        // reject it later anyway, but at that point every xpub has been
+        // typed and the whole ceremony restarts.
+        if already.iter().any(|k| k.xpub == xpub) {
+            render::warn(
+                "that xpub is already part of this wallet — each cosigner \
+                 contributes a DIFFERENT key. A repeated key would weaken the quorum.",
+            );
+            continue;
+        }
+
         let fp = input::prompt(&format!(
             "Cosigner {index}/{total} master fingerprint (8 hex chars): "
         ))
@@ -876,7 +984,7 @@ fn read_cosigner_xpub(index: usize, total: usize, config: &Config) -> Result<Key
             }
         };
 
-        let path: DerivationPath = config.script.account_path(config.network, config.account);
+        // `path` was computed above for the depth check; reuse it.
         return Ok(KeyOrigin {
             fingerprint,
             path,
@@ -889,6 +997,11 @@ fn read_cosigner_xpub(index: usize, total: usize, config: &Config) -> Result<Key
 
 /// Rewrite a SLIP-132 key (`Zpub…`, `zpub…`, …) into the canonical `xpub`
 /// form so it can be parsed. Only the four version bytes differ.
+///
+/// Only the ten registered Bitcoin SLIP-132 versions are accepted. Anything
+/// else is refused rather than guessed at: an unknown prefix rewritten to
+/// `xpub` would happily parse — a Litecoin `Ltub`, say — and produce a
+/// descriptor for a wallet that exists on the wrong chain.
 fn reencode_slip132(raw: &str) -> Result<String, String> {
     use bitcoin::base58;
 
@@ -896,17 +1009,36 @@ fn reencode_slip132(raw: &str) -> Result<String, String> {
     if decoded.len() != 78 {
         return Err("extended key has the wrong length".into());
     }
-    let mainnet = !matches!(decoded[0], 0x04 if decoded[1] == 0x35)
-        && !matches!(decoded[0], 0x02 if decoded[1] == 0x42 || decoded[1] == 0x57)
-        && !(decoded[0] == 0x04 && matches!(decoded[1], 0x4A | 0x5F));
+
+    // (version, is_mainnet) — the SLIP-132 registry entries for Bitcoin.
+    const KNOWN: [([u8; 4], bool); 10] = [
+        ([0x04, 0x88, 0xB2, 0x1E], true),  // xpub
+        ([0x04, 0x9D, 0x7C, 0xB2], true),  // ypub
+        ([0x04, 0xB2, 0x47, 0x46], true),  // zpub
+        ([0x02, 0x95, 0xB4, 0x3F], true),  // Ypub
+        ([0x02, 0xAA, 0x7E, 0xD3], true),  // Zpub
+        ([0x04, 0x35, 0x87, 0xCF], false), // tpub
+        ([0x04, 0x4A, 0x52, 0x62], false), // upub
+        ([0x04, 0x5F, 0x1C, 0xF6], false), // vpub
+        ([0x02, 0x42, 0x89, 0xEF], false), // Upub
+        ([0x02, 0x57, 0x54, 0x83], false), // Vpub
+    ];
+
+    let version: [u8; 4] = decoded[..4].try_into().expect("length checked above");
+    let Some((_, mainnet)) = KNOWN.iter().find(|(v, _)| *v == version) else {
+        return Err(format!(
+            "unrecognised extended-key version {:02x}{:02x}{:02x}{:02x} — \
+             not a Bitcoin xpub/ypub/zpub or testnet equivalent",
+            version[0], version[1], version[2], version[3]
+        ));
+    };
 
     let mut out = decoded;
-    let version: [u8; 4] = if mainnet {
-        [0x04, 0x88, 0xB2, 0x1E] // xpub
+    out[..4].copy_from_slice(if *mainnet {
+        &[0x04, 0x88, 0xB2, 0x1E] // xpub
     } else {
-        [0x04, 0x35, 0x87, 0xCF] // tpub
-    };
-    out[..4].copy_from_slice(&version);
+        &[0x04, 0x35, 0x87, 0xCF] // tpub
+    });
     Ok(base58::encode_check(&out))
 }
 
@@ -932,15 +1064,21 @@ fn show_mnemonic(secret: &Secret) -> Result<(), String> {
 /// enough to catch a skipped or transposed line without being tedious.
 fn verify_written_down(secret: &Secret) -> Result<(), String> {
     render::section("VERIFY YOUR BACKUP");
+    println!("  Answer from your WRITTEN copy, not from the screen. Input is hidden —");
+    println!("  these are real seed words and must not land in the terminal's scrollback.");
     let words = secret.words();
     let picks = pick_positions(words.len(), 3)?;
 
     for pos in picks {
         loop {
-            let answer = input::prompt(&format!("Word #{}: ", pos + 1))
-                .map_err(|e| e.to_string())?
-                .to_lowercase();
-            if answer == words[pos] {
+            // Hidden input: the answers are actual seed words. Echoing them
+            // would put three of them into scrollback, undoing the care taken
+            // everywhere else.
+            let answer = input::read_hidden(&format!("Word #{}: ", pos + 1))
+                .map_err(|e| e.to_string())?;
+            // Compare in place — `to_lowercase()` would copy a seed word into
+            // an unzeroized allocation.
+            if answer.trim().eq_ignore_ascii_case(words[pos]) {
                 break;
             }
             render::warn("That does not match. Check your written copy and try again.");
@@ -1007,10 +1145,24 @@ mod tests {
     fn quorum_parsing_rejects_nonsense() {
         assert!(parse_quorum("4-of-3").is_err(), "M > N");
         assert!(parse_quorum("0-of-3").is_err(), "M = 0");
-        assert!(parse_quorum("2-of-16").is_err(), "N > 15");
         assert!(parse_quorum("abc").is_err());
         assert!(parse_quorum("2").is_err());
         assert!(parse_quorum("").is_err());
+    }
+
+    #[test]
+    fn quorum_bounds_differ_between_multisig_and_shamir() {
+        // Multisig stops at 15 cosigners; SLIP-39 allows 16 shares. The two
+        // limits must not bleed into each other — --shamir 2-of-16 once
+        // failed with a complaint about "cosigners".
+        assert!(parse_multisig_quorum("2-of-15").is_ok());
+        assert!(parse_multisig_quorum("2-of-16").is_err());
+        assert_eq!(parse_shamir_quorum("2-of-16").unwrap(), (2, 16));
+        assert!(parse_shamir_quorum("2-of-17").is_err());
+        // A Shamir threshold of 1 is a copy, not a split.
+        assert!(parse_shamir_quorum("1-of-3").is_err());
+        // Multisig 1-of-N is unusual but valid script-wise.
+        assert!(parse_multisig_quorum("1-of-3").is_ok());
     }
 
     #[test]

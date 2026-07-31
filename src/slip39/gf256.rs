@@ -31,6 +31,8 @@ const TABLES: ([u8; 255], [u8; 256]) = build_tables();
 const EXP: [u8; 255] = TABLES.0;
 const LOG: [u8; 256] = TABLES.1;
 
+use zeroize::Zeroizing;
+
 /// Evaluate the interpolated polynomial through `shares` at abscissa `x`.
 ///
 /// `shares` is a slice of `(x, y_bytes)` points. All `y` values must be the
@@ -38,13 +40,17 @@ const LOG: [u8; 256] = TABLES.1;
 ///
 /// This is the operation that both splits and recovers: splitting evaluates
 /// at each share index, recovery evaluates at index 255 (the secret) and 254
-/// (the digest).
-pub fn interpolate(shares: &[(u8, Vec<u8>)], x: u8) -> Result<Vec<u8>, String> {
+/// (the digest). Everything flowing through here is secret material, so the
+/// result is born zeroized and allocated exactly once.
+pub fn interpolate<V: AsRef<[u8]>>(
+    shares: &[(u8, V)],
+    x: u8,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     if shares.is_empty() {
         return Err("no shares to interpolate".into());
     }
-    let len = shares[0].1.len();
-    if shares.iter().any(|s| s.1.len() != len) {
+    let len = shares[0].1.as_ref().len();
+    if shares.iter().any(|s| s.1.as_ref().len() != len) {
         return Err("share values differ in length".into());
     }
     // Duplicate abscissas would make the Lagrange basis divide by zero.
@@ -56,7 +62,7 @@ pub fn interpolate(shares: &[(u8, Vec<u8>)], x: u8) -> Result<Vec<u8>, String> {
 
     // If x is already one of the sample points, the answer is that sample.
     if let Some(s) = shares.iter().find(|s| s.0 == x) {
-        return Ok(s.1.clone());
+        return Ok(Zeroizing::new(s.1.as_ref().to_vec()));
     }
 
     let log_prod: i32 = shares
@@ -64,7 +70,7 @@ pub fn interpolate(shares: &[(u8, Vec<u8>)], x: u8) -> Result<Vec<u8>, String> {
         .map(|s| LOG[(s.0 ^ x) as usize] as i32)
         .sum();
 
-    let mut result = vec![0u8; len];
+    let mut result = Zeroizing::new(vec![0u8; len]);
     for share in shares {
         // Lagrange basis polynomial for this share, in log form.
         let denom: i32 = shares
@@ -74,7 +80,7 @@ pub fn interpolate(shares: &[(u8, Vec<u8>)], x: u8) -> Result<Vec<u8>, String> {
         let log_basis =
             (log_prod - LOG[(share.0 ^ x) as usize] as i32 - denom).rem_euclid(255);
 
-        for (out, &val) in result.iter_mut().zip(share.1.iter()) {
+        for (out, &val) in result.iter_mut().zip(share.1.as_ref().iter()) {
             // log is undefined at zero; zero contributes nothing.
             if val != 0 {
                 let idx = ((LOG[val as usize] as i32 + log_basis) % 255) as usize;
@@ -106,8 +112,8 @@ mod tests {
     #[test]
     fn interpolating_at_a_sample_point_returns_that_sample() {
         let shares = vec![(0u8, vec![1, 2, 3]), (1u8, vec![4, 5, 6])];
-        assert_eq!(interpolate(&shares, 0).unwrap(), vec![1, 2, 3]);
-        assert_eq!(interpolate(&shares, 1).unwrap(), vec![4, 5, 6]);
+        assert_eq!(interpolate(&shares, 0).unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(interpolate(&shares, 1).unwrap().as_slice(), &[4, 5, 6]);
     }
 
     #[test]
@@ -117,7 +123,7 @@ mod tests {
         let base = vec![(0u8, vec![0xAA, 0xBB]), (1u8, vec![0x11, 0x22])];
         let secret = interpolate(&base, 255).unwrap();
 
-        let p2 = interpolate(&base, 2).unwrap();
+        let p2 = interpolate(&base, 2).unwrap().to_vec();
         let from_other_pair = interpolate(&[(1u8, vec![0x11, 0x22]), (2u8, p2)], 255).unwrap();
         assert_eq!(secret, from_other_pair);
     }
@@ -130,6 +136,6 @@ mod tests {
         let ragged = vec![(0u8, vec![1, 2]), (1u8, vec![3])];
         assert!(interpolate(&ragged, 0).is_err());
 
-        assert!(interpolate(&[], 0).is_err());
+        assert!(interpolate::<Vec<u8>>(&[], 0).is_err());
     }
 }

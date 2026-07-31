@@ -19,19 +19,27 @@ pub const fn bytes_for_words(words: usize) -> usize {
     match words {
         12 => 16,
         24 => 32,
+        // Unreachable: the CLI validates words to 12|24 before this. Fail
+        // toward MORE entropy, never less, if a future caller slips through.
         _ => 32,
     }
 }
 
 /// Minimum number of d6 rolls to reach the requested entropy.
 ///
-/// Each roll carries log2(6) ≈ 2.585 bits. We round *up* and add no fudge
-/// factor beyond that — the SHA-256 extraction step below does not create
-/// entropy, so the roll count must stand on its own.
+/// Each roll carries log2(6) ≈ 2.585 bits. 50 rolls exceed 128 bits. 99
+/// rolls are 255.91 bits — fractionally *under* 256, accepted deliberately
+/// because 99 is Coldcard's documented convention and the 0.09-bit shortfall
+/// is meaningless; the honest framing matters more than the rounding. The
+/// SHA-256 step below is an extractor, not a source, so these counts carry
+/// the whole burden.
 pub const fn dice_rolls_for_bytes(bytes: usize) -> usize {
     match bytes {
-        16 => 50,  // 50 * 2.585 = 129.3 bits
-        _ => 99,   // 99 * 2.585 = 255.9 bits ~= the Coldcard 99-roll standard
+        16 => 50, // 129.2 bits
+        32 => 99, // 255.9 bits — the Coldcard convention
+        // Unreachable from the CLI (12/24 words only); over-collect rather
+        // than under-collect if a future caller passes something new.
+        _ => 99,
     }
 }
 
@@ -56,10 +64,13 @@ pub fn from_os(n: usize) -> Result<Zeroizing<Vec<u8>>, String> {
 
 /// Extract `n` bytes of entropy from a sequence of d6 rolls.
 ///
-/// The rolls are hashed as their ASCII digits ('1'..='6'), matching the
-/// Coldcard / Ian Coleman convention so the same rolls reproduce the same
-/// seed on independent implementations — that is what makes the result
-/// verifiable against a second tool.
+/// The rolls are hashed as their ASCII digits ('1'..='6'), matching
+/// Coldcard's documented dice method, so the same rolls reproduce the same
+/// seed there — that is what makes the result verifiable against a second
+/// tool. Note that Ian Coleman's web tool is NOT equivalent in its dice
+/// mode: it remaps every rolled 6 to 0 before hashing, so it yields
+/// different words for the same physical rolls. To cross-check there, enter
+/// the rolls in its "Base 10" mode instead.
 ///
 /// SHA-256 here is an *extractor*, not a source: it spreads the rolls'
 /// entropy evenly across the output. It cannot add entropy that the rolls

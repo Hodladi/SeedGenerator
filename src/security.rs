@@ -73,6 +73,51 @@ pub fn harden() -> Hardening {
     }
 }
 
+/// Wipe the screen and scrollback, then exit. Runs inside a signal handler,
+/// so it may only use async-signal-safe calls: `write` and `_exit`.
+///
+/// `3J` clears scrollback, `2J` the visible screen — the same sequence the
+/// normal exit path uses.
+#[cfg(unix)]
+extern "C" fn wipe_and_exit(sig: libc::c_int) {
+    const WIPE: &[u8] =
+        b"\x1b[3J\x1b[2J\x1b[H[seedgen] interrupted \xe2\x80\x94 screen and scrollback cleared\n";
+    unsafe {
+        libc::write(libc::STDOUT_FILENO, WIPE.as_ptr().cast(), WIPE.len());
+        libc::_exit(128 + sig);
+    }
+}
+
+/// Make interruption behave like the normal exit: screen wiped first.
+///
+/// Without this, Ctrl-C mid-flow leaves everything the program had printed —
+/// dice rolls, a seed phrase, Shamir shares — sitting in the terminal and its
+/// scrollback. The handler covers deliberate interruption (SIGINT/SIGTERM/
+/// SIGHUP/SIGQUIT) and abnormal death (SIGABRT, which `panic = "abort"`
+/// raises). Exiting from the SIGABRT handler also means macOS never gets to
+/// write a crash report for it, which for this program is the preferred
+/// trade: less diagnostics, no register snapshot on disk.
+#[cfg(unix)]
+pub fn install_interrupt_wipe() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = wipe_and_exit as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        for sig in [
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGABRT,
+        ] {
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_interrupt_wipe() {}
+
 /// Advisory check: is anything obviously connecting this machine to a network?
 ///
 /// This is a *reminder*, not a security boundary — an attacker controls the

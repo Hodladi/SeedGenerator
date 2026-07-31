@@ -49,10 +49,14 @@ fn customization(extendable: bool) -> &'static [u8] {
 
 /// Compute the three checksum words for `data`.
 pub fn create(data: &[u16], extendable: bool) -> [u16; CHECKSUM_WORDS] {
-    let mut values: Vec<u16> = customization(extendable)
-        .iter()
-        .map(|&b| u16::from(b))
-        .collect();
+    // `values` carries the share's secret words while the checksum runs.
+    let mut values: zeroize::Zeroizing<Vec<u16>> = zeroize::Zeroizing::new(
+        customization(extendable)
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect(),
+    );
+    values.reserve(data.len() + CHECKSUM_WORDS);
     values.extend_from_slice(data);
     values.extend_from_slice(&[0; CHECKSUM_WORDS]);
 
@@ -66,10 +70,13 @@ pub fn create(data: &[u16], extendable: bool) -> [u16; CHECKSUM_WORDS] {
 
 /// Verify a full share (data words followed by the three checksum words).
 pub fn verify(share: &[u16], extendable: bool) -> bool {
-    let mut values: Vec<u16> = customization(extendable)
-        .iter()
-        .map(|&b| u16::from(b))
-        .collect();
+    let mut values: zeroize::Zeroizing<Vec<u16>> = zeroize::Zeroizing::new(
+        customization(extendable)
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect(),
+    );
+    values.reserve(share.len());
     values.extend_from_slice(share);
     polymod(&values) == 1
 }
