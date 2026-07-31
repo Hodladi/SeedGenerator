@@ -169,11 +169,105 @@ pub fn read_dice(count: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(rolls)
 }
 
-/// Read a mnemonic the user already holds, without echoing it.
-pub fn read_mnemonic() -> io::Result<Zeroizing<String>> {
+/// Resolve one typed token to a BIP39 word.
+///
+/// Accepts the full word or any unambiguous prefix. BIP39's English list is
+/// built so the first four letters identify a word uniquely, which is why a
+/// four-letter prefix is always enough — and why metal backup plates only
+/// stamp four letters.
+///
+/// Comparison is done in place: `to_lowercase()` would copy a seed word into
+/// an unzeroized allocation.
+fn resolve_word(token: &str) -> Option<&'static str> {
+    let list = crate::seed::wordlist();
+
+    if let Some(w) = list.iter().find(|w| w.eq_ignore_ascii_case(token)) {
+        return Some(w);
+    }
+    if token.len() >= 4 {
+        let mut hits = list.iter().filter(|w| {
+            w.len() >= token.len()
+                && w.as_bytes()[..token.len()].eq_ignore_ascii_case(token.as_bytes())
+        });
+        // Only accept a prefix that matches exactly one word.
+        if let (Some(w), None) = (hits.next(), hits.next()) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// Read a mnemonic the user already holds, one word at a time.
+///
+/// Each word is checked against the wordlist as it is entered, so a typo is
+/// caught at the word that caused it instead of surfacing as a checksum
+/// failure after all 24 are in. Input stays hidden throughout — these are
+/// real seed words and must not reach the terminal's scrollback.
+///
+/// Pasting the whole phrase on one line still works: the prompt takes as
+/// many words as it is given.
+pub fn read_mnemonic_words(count: usize) -> io::Result<Zeroizing<String>> {
+    let mut words: Vec<&'static str> = Vec::with_capacity(count);
+
     println!();
-    println!("  Type the seed words separated by spaces. Input is hidden.");
-    read_hidden("Words: ")
+    println!("  Enter your {count} words, one per line. Input is hidden.");
+    println!();
+    println!("    · The first 4 letters are enough — 'aban' means 'abandon'.");
+    println!("    · Type 'back' to correct the previous word.");
+    println!("    · Pasting the whole phrase on one line also works.");
+    println!();
+
+    while words.len() < count {
+        let raw = read_hidden(&format!("Word {:>2} of {count}: ", words.len() + 1))?;
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.eq_ignore_ascii_case("back") {
+            match words.pop() {
+                Some(_) => println!("  ← removed word {}.", words.len() + 1),
+                None => println!("  Nothing to undo yet."),
+            }
+            continue;
+        }
+
+        // Take as many words as this line offers, stopping at the first one
+        // that is not a BIP39 word so the position is unambiguous.
+        let mut rejected: Option<String> = None;
+        let mut extra = 0usize;
+        for token in entry.split_whitespace() {
+            match resolve_word(token) {
+                Some(_) if words.len() == count => extra += 1,
+                Some(w) => words.push(w),
+                None => {
+                    rejected = Some(token.to_string());
+                    break;
+                }
+            }
+        }
+
+        if let Some(bad) = rejected {
+            // Naming it is safe: it is not a BIP39 word, so it is not part
+            // of anyone's seed — and the user cannot fix a typo they cannot
+            // see.
+            println!("  ! '{bad}' is not a BIP39 word. Check the spelling and re-enter it.");
+        }
+        if extra > 0 {
+            println!(
+                "  ! {extra} extra word(s) ignored — you chose a {count}-word phrase. \
+                 Type 'back' if the length was wrong."
+            );
+        }
+    }
+
+    let mut phrase = Zeroizing::new(String::with_capacity(count * 9));
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            phrase.push(' ');
+        }
+        phrase.push_str(w);
+    }
+    Ok(phrase)
 }
 
 #[cfg(test)]
@@ -204,5 +298,40 @@ mod tests {
         assert_eq!(parse_batch("120").unwrap_err(), '0');
         assert_eq!(parse_batch("7").unwrap_err(), '7');
         assert_eq!(parse_batch("12a").unwrap_err(), 'a');
+    }
+
+    #[test]
+    fn words_resolve_from_full_spelling_and_case() {
+        assert_eq!(super::resolve_word("abandon"), Some("abandon"));
+        assert_eq!(super::resolve_word("ABANDON"), Some("abandon"));
+        assert_eq!(super::resolve_word("AbOuT"), Some("about"));
+        assert_eq!(super::resolve_word("zoo"), Some("zoo"));
+    }
+
+    #[test]
+    fn four_letter_prefixes_are_unambiguous_across_the_whole_list() {
+        // BIP39's English list is constructed so the first four letters
+        // identify a word uniquely. If that ever failed, metal backup plates
+        // stamped with four letters would be ambiguous too — so assert it
+        // over all 2048 rather than trusting the claim.
+        for w in crate::seed::wordlist().iter() {
+            let prefix: String = w.chars().take(4).collect();
+            assert_eq!(
+                super::resolve_word(&prefix),
+                Some(*w),
+                "prefix '{prefix}' did not resolve to '{w}'"
+            );
+        }
+    }
+
+    #[test]
+    fn short_or_unknown_tokens_are_refused() {
+        // Three letters are ambiguous ("abs" -> absent/absorb/abstract...).
+        assert_eq!(super::resolve_word("abs"), None);
+        assert_eq!(super::resolve_word("ab"), None);
+        assert_eq!(super::resolve_word("xyzzy"), None);
+        assert_eq!(super::resolve_word(""), None);
+        // A 3-letter word that IS a whole word still resolves exactly.
+        assert_eq!(super::resolve_word("zoo"), Some("zoo"));
     }
 }

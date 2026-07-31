@@ -101,7 +101,8 @@ OPTIONS:
     --passphrase             Prompt for a BIP39 passphrase (the '25th word')
     --shamir <M-of-N>        Also split the seed into SLIP-39 shares, e.g. 3-of-5
     --recover-shamir         Rebuild a seed from SLIP-39 shares
-    --import                 Derive from an existing mnemonic instead
+    --import                 Verify an existing mnemonic instead of generating
+                             (asks about a passphrase; 4-letter prefixes work)
     --export <DIR>           Write watch-only files (public data only)
     --label <NAME>           Name for exported files          [default: wallet]
     --qr                     Show QR codes for public data
@@ -497,7 +498,27 @@ fn run(config: &Config) -> Result<(), String> {
         return run_recover_shamir();
     }
 
-    let passphrase = if config.passphrase {
+    // Import exists to verify a backup, and deriving without a passphrase
+    // that the wallet actually uses yields a DIFFERENT wallet with no error
+    // — a fingerprint and address that look wrong, leading the operator to
+    // conclude their backup is bad. Never let that happen silently: when
+    // importing, always ask.
+    let mut passphrase_wanted = config.passphrase;
+    if config.import && !passphrase_wanted {
+        render::section("BIP39 PASSPHRASE");
+        println!("  If this wallet uses a passphrase (the '25th word'), it must be");
+        println!("  entered here too. Without it the derivation produces a completely");
+        println!("  different wallet — and nothing about the result would look wrong.");
+        println!();
+        passphrase_wanted = input::confirm("Does this wallet use a BIP39 passphrase?", false)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let passphrase = if passphrase_wanted {
+        // The import branch above already printed this heading.
+        if !config.import {
+            render::section("BIP39 PASSPHRASE");
+        }
         collect_passphrase()?
     } else {
         Zeroizing::new(String::new())
@@ -635,10 +656,10 @@ fn run_recover_shamir() -> Result<(), String> {
 /// error at any point — the funds simply are not where you expect. The
 /// confirmation is the only defence.
 fn collect_passphrase() -> Result<Zeroizing<String>, String> {
-    render::section("BIP39 PASSPHRASE");
-    println!("  This is the '25th word'. It produces a completely different wallet");
-    println!("  from the same seed words. If you lose it, the funds are gone — the");
-    println!("  seed words alone will NOT recover them. Input is hidden.");
+    println!();
+    println!("  The passphrase is case- and space-sensitive, and produces a completely");
+    println!("  different wallet from the same seed words. If you lose it, the funds are");
+    println!("  gone — the seed words alone will NOT recover them. Input is hidden.");
     println!();
 
     loop {
@@ -697,7 +718,15 @@ fn collect_entropy(config: &Config) -> Result<Zeroizing<Vec<u8>>, String> {
 fn make_secret(config: &Config, passphrase: &str) -> Result<Secret, String> {
     if config.import {
         render::section("IMPORT EXISTING SEED");
-        let words = input::read_mnemonic().map_err(|e| e.to_string())?;
+        let labels: Vec<String> = seed::VALID_WORD_COUNTS
+            .iter()
+            .map(|n| format!("{n} words"))
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let choice = input::choose("How long is your seed phrase?", &refs, 0)
+            .map_err(|e| e.to_string())?;
+        let words = input::read_mnemonic_words(seed::VALID_WORD_COUNTS[choice])
+            .map_err(|e| e.to_string())?;
         Secret::from_words(&words, passphrase)
     } else {
         let entropy = collect_entropy(config)?;

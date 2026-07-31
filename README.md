@@ -412,9 +412,40 @@ this as a way to understand and verify what that hardware does.
 
 ## Verifying a backup
 
-Re-run with `--import`, type the words back in, and check that the
-fingerprint and first address match what was shown at generation time. This
-catches a mis-transcribed seed while it still costs nothing to fix.
+```bash
+seedgen --import
+```
+
+Type the words back in and check that the fingerprint and first address
+match what was shown at generation time. This catches a mis-transcribed seed
+while it still costs nothing to fix.
+
+Words are entered **one at a time**, and each is checked against the
+wordlist as you type it — so a misspelling is caught at the word that caused
+it, rather than surfacing as a checksum failure once all 24 are in with no
+clue which one was wrong. Input stays hidden throughout.
+
+Three shortcuts:
+
+* **Four letters are enough.** `aban` resolves to `abandon`. BIP39's English
+  list is built so the first four letters identify a word uniquely — the
+  same property that lets metal backup plates stamp only four letters. The
+  test suite asserts this across all 2048 words rather than trusting it.
+* **`back`** un-enters the previous word, so a mistake costs one line, not a
+  restart.
+* **Pasting the whole phrase** on one line still works; the prompt takes as
+  many words as it is given.
+
+### If you use a passphrase, say so
+
+`--import` asks whether the wallet uses a BIP39 passphrase before it asks
+for any words. Answer honestly: deriving without a passphrase the wallet
+actually uses produces a **completely different wallet**, and nothing about
+the result looks wrong — you would simply see a fingerprint and address that
+do not match your records, and conclude your backup was bad.
+
+This is why the question is asked rather than left to a flag you might
+forget. `--passphrase` still works if you prefer to state it up front.
 
 ## Correctness
 

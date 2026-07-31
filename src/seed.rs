@@ -7,6 +7,18 @@
 use bip39::{Language, Mnemonic};
 use zeroize::{Zeroize, Zeroizing};
 
+/// The 2048-word BIP39 English wordlist.
+///
+/// Exposed so input handling can validate each word as it is typed, rather
+/// than accepting 24 words and failing on the checksum at the end with no
+/// clue which one was wrong.
+pub fn wordlist() -> &'static [&'static str; 2048] {
+    Language::English.word_list()
+}
+
+/// Word counts BIP39 permits, longest first — 24 is the common choice.
+pub const VALID_WORD_COUNTS: [usize; 5] = [24, 12, 15, 18, 21];
+
 /// A generated mnemonic together with the seed derived from it.
 pub struct Secret {
     mnemonic: Mnemonic,
